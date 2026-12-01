@@ -9,6 +9,7 @@ Falls back to local zero-configuration SQLite when running offline.
 import json
 import uuid
 import logging
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from config import DATABASE_URL, DATABASE_PATH
 
@@ -78,6 +79,18 @@ def init_db():
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_user ON vocabulary(user_id);")
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_important ON vocabulary(user_id, is_important);")
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_word ON vocabulary(user_id, clean_word);")
+                    cursor.execute("""
+                        CREATE TABLE IF NOT EXISTS login_otps (
+                            id VARCHAR(64) PRIMARY KEY,
+                            user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                            otp_hash VARCHAR(255) NOT NULL,
+                            attempts INTEGER DEFAULT 0,
+                            used BOOLEAN DEFAULT FALSE,
+                            expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
+                    cursor.execute("CREATE INDEX IF NOT EXISTS idx_otp_user ON login_otps(user_id);")
                 else:
                     logger.info("Initializing local SQLite database tables...")
                     cursor.execute("""
@@ -114,6 +127,19 @@ def init_db():
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_user ON vocabulary(user_id);")
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_important ON vocabulary(user_id, is_important);")
                     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocab_word ON vocabulary(user_id, clean_word);")
+                    cursor.execute("""
+                        CREATE TABLE IF NOT EXISTS login_otps (
+                            id TEXT PRIMARY KEY,
+                            user_id TEXT NOT NULL,
+                            otp_hash TEXT NOT NULL,
+                            attempts INTEGER DEFAULT 0,
+                            used BOOLEAN DEFAULT 0,
+                            expires_at TIMESTAMP NOT NULL,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                        );
+                    """)
+                    cursor.execute("CREATE INDEX IF NOT EXISTS idx_otp_user ON login_otps(user_id);")
     finally:
         conn.close()
 
@@ -386,5 +412,117 @@ def get_vocab_stats(user_id: str) -> Dict[str, Any]:
                 "important_words": important,
                 "languages": languages
             }
+    finally:
+        conn.close()
+
+# ----------------- OTP & PASSWORD RESET OPERATIONS ----------------- #
+
+def _to_utc_datetime(value: Any) -> datetime:
+    """Normalizes DB timestamp strings or datetimes into timezone-aware UTC datetimes."""
+    if isinstance(value, str):
+        dt = datetime.fromisoformat(value)
+    else:
+        dt = value
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+def create_login_otp(user_id: str, otp_hash: str, expires_at: datetime) -> str:
+    """Invalidates older unused OTPs for this user and stores a new hashed 6-digit OTP."""
+    conn = get_db()
+    otp_id = str(uuid.uuid4())
+    exp_val = expires_at if is_postgres() else expires_at.isoformat()
+    used_true = "TRUE" if is_postgres() else "1"
+    used_false = False if is_postgres() else 0
+    try:
+        with conn:
+            with conn.cursor() as cursor:
+                invalidate_sql = adapt_sql(f"UPDATE login_otps SET used = {used_true} WHERE user_id = ? AND used = ?")
+                cursor.execute(invalidate_sql, (user_id, used_false))
+
+                insert_sql = adapt_sql("""
+                    INSERT INTO login_otps (id, user_id, otp_hash, attempts, used, expires_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                """)
+                cursor.execute(insert_sql, (otp_id, user_id, otp_hash, used_false, exp_val))
+        return otp_id
+    finally:
+        conn.close()
+
+def get_latest_active_otp(user_id: str) -> Optional[Dict[str, Any]]:
+    """Returns the latest unused OTP record for a user, if any."""
+    conn = get_db()
+    used_false = False if is_postgres() else 0
+    try:
+        with conn.cursor() as cursor:
+            sql = adapt_sql("""
+                SELECT id, user_id, otp_hash, attempts, used, expires_at
+                FROM login_otps
+                WHERE user_id = ? AND used = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+            """)
+            cursor.execute(sql, (user_id, used_false))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            record = dict(row)
+            record["used"] = bool(record["used"])
+            record["expires_at"] = _to_utc_datetime(record["expires_at"])
+            return record
+    finally:
+        conn.close()
+
+def increment_otp_attempts(otp_id: str, max_attempts: int) -> int:
+    """Increments wrong-guess counter and locks the OTP if max attempts reached."""
+    conn = get_db()
+    try:
+        with conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    adapt_sql("UPDATE login_otps SET attempts = attempts + 1 WHERE id = ?"),
+                    (otp_id,)
+                )
+                cursor.execute(
+                    adapt_sql("SELECT attempts FROM login_otps WHERE id = ?"),
+                    (otp_id,)
+                )
+                row = cursor.fetchone()
+                attempts = dict(row)["attempts"] if row else max_attempts
+                if attempts >= max_attempts:
+                    used_val = True if is_postgres() else 1
+                    cursor.execute(
+                        adapt_sql("UPDATE login_otps SET used = ? WHERE id = ?"),
+                        (used_val, otp_id)
+                    )
+                return attempts
+    finally:
+        conn.close()
+
+def mark_otp_used(otp_id: str) -> None:
+    """Marks an OTP as consumed so it cannot be reused."""
+    conn = get_db()
+    used_val = True if is_postgres() else 1
+    try:
+        with conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    adapt_sql("UPDATE login_otps SET used = ? WHERE id = ?"),
+                    (used_val, otp_id)
+                )
+    finally:
+        conn.close()
+
+def update_user_password(user_id: str, new_password_hash: str) -> bool:
+    """Updates a user's hashed password."""
+    conn = get_db()
+    try:
+        with conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    adapt_sql("UPDATE users SET password_hash = ? WHERE id = ?"),
+                    (new_password_hash, user_id)
+                )
+                return cursor.rowcount > 0
     finally:
         conn.close()

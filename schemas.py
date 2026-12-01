@@ -6,6 +6,20 @@ class AuthRequest(BaseModel):
     email: str
     password: str
 
+class ForgotPasswordRequest(BaseModel):
+    """Payload to request a 6-digit email verification code."""
+    email: str
+
+class VerifyOtpRequest(BaseModel):
+    """Payload to verify a 6-digit OTP and sign in."""
+    email: str
+    otp: str
+
+class SetPasswordRequest(BaseModel):
+    """Payload to optionally update password after OTP login or with current password."""
+    new_password: str
+    current_password: Optional[str] = None
+
 class LookupRequest(BaseModel):
     """Payload for Word/Phrase/Question search."""
     query: str

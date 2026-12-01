@@ -18,6 +18,13 @@ SECRET_KEY = os.getenv("SECRET_KEY", "vocab_super_secret_jwt_key_2026_change_in_
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
 
+# --- Email / Brevo OTP Settings ---
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+FROM_EMAIL = os.getenv("FROM_EMAIL", "").strip()
+FROM_NAME = os.getenv("FROM_NAME", "LinguaVault").strip()
+OTP_EXPIRE_MINUTES = 10
+OTP_MAX_ATTEMPTS = 5
+
 # --- Groq AI Settings ---
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
